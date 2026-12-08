@@ -6,6 +6,21 @@ Model loading and chat code for Mistizik's Umay experiments. Training research a
 
 The only locally recovered conversational adapter is an experimental LoRA pilot over `unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit` at revision `a8e82a934394c6858f5ee545fa55e1e8cc67065f`. It was trained on 5,000 synthetic Turkish instruction examples for 625 optimizer steps. Its small 12-prompt check is not a quality benchmark; human review found awkward Turkish and unreliable answers. It is not Umay 1.0 or release-ready.
 
+## Experimental 4B training
+
+`train_umay_4b_sft_qlora.py` runs bounded QLoRA on `Qwen/Qwen3.5-4B-Base` revision `1001bb4d826a52d1f399e183466143f4da7b741b`. It accepts either the pinned Daily Dialogues preparation or the bilingual Umay 1.0 candidate manifest. The bilingual candidate is quarantined pending human language and rights review; training it does not clear those gates. Defaults are deliberately limited to 32 examples and 4 steps. Keep resulting adapters and datasets private and out of Git.
+
+Example, after preparing an approved local dataset and installing the training dependencies:
+
+```sh
+python train_umay_4b_sft_qlora.py \
+  --prepared-dir /path/to/prepared-data \
+  --output-dir /path/to/private-output \
+  --allocator-cap-gib 7.75 --max-length 2048
+```
+
+The adapter can be opened with `chat.py --adapter-dir /path/to/private-output/adapter`. The 7.75 GiB limit is an allocator cap, not proof that training fits a physical 8 GiB card; verify on the target GPU.
+
 Adapter ZIPs are private local artifacts and are deliberately not included here. Extract one so that the `adapter/` directory is available, then run:
 
 ```sh

@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 
 
-BASE_MODEL = "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit"
-BASE_REVISION = "a8e82a934394c6858f5ee545fa55e1e8cc67065f"
+BASE_REVISIONS = {
+    "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit": "a8e82a934394c6858f5ee545fa55e1e8cc67065f",
+    "Qwen/Qwen3.5-4B-Base": "1001bb4d826a52d1f399e183466143f4da7b741b",
+}
 SYSTEM_PROMPT = (
     "You are Umay, a Turkish-English conversational assistant. Reply in the user's "
     "language. Be natural, clear, and concise unless detail is requested. Do not "
@@ -27,8 +29,10 @@ def main():
     if not config_path.is_file():
         parser.error(f"adapter_config.json not found under {args.adapter_dir}")
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    if config.get("base_model_name_or_path") != BASE_MODEL:
-        parser.error("adapter does not match this repository's pinned base model")
+    base_model = config.get("base_model_name_or_path")
+    base_revision = BASE_REVISIONS.get(base_model)
+    if base_revision is None:
+        parser.error(f"adapter base model is not pinned here: {base_model}")
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
 
@@ -37,11 +41,11 @@ def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     if not torch.cuda.is_available():
-        parser.error("CUDA is required for this 12B quantized base model")
+        parser.error("CUDA is required for the pinned quantized base model")
     tokenizer = AutoTokenizer.from_pretrained(args.adapter_dir)
     model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL,
-        revision=BASE_REVISION,
+        base_model,
+        revision=base_revision,
         torch_dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
         device_map="auto",
