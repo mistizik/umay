@@ -7,8 +7,9 @@ from pathlib import Path
 
 
 QWEN_BASE_MODEL = "Qwen/Qwen3.5-4B-Base"
+NEMO_BASE_MODEL = "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit"
 BASE_REVISIONS = {
-    "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit": "a8e82a934394c6858f5ee545fa55e1e8cc67065f",
+    NEMO_BASE_MODEL: "a8e82a934394c6858f5ee545fa55e1e8cc67065f",
     QWEN_BASE_MODEL: "1001bb4d826a52d1f399e183466143f4da7b741b",
 }
 SYSTEM_PROMPT = (
@@ -16,6 +17,11 @@ SYSTEM_PROMPT = (
     "language. Be natural, clear, and concise unless detail is requested. Do not "
     "invent facts when you do not know or are unsure; state uncertainty honestly. "
     "Ask a brief clarifying question when the request is ambiguous."
+)
+NEMO_SYSTEM_PROMPT = (
+    "You are Umay. Reply in the user's language. Give the direct answer first and follow the requested format. "
+    "When the source does not contain the answer, say it is not stated. "
+    "If a source is ambiguous or contradictory, say what is unclear. Do not guess."
 )
 
 
@@ -32,7 +38,7 @@ def main():
     parser.add_argument("--adapter-dir", type=Path, required=True,
                         help="Extracted adapter directory (the ZIP's adapter/ folder)")
     parser.add_argument("--max-new-tokens", type=int, default=384)
-    parser.add_argument("--system-prompt", default=SYSTEM_PROMPT)
+    parser.add_argument("--system-prompt", help="override the selected base model's default prompt")
     args = parser.parse_args()
     config_path = args.adapter_dir / "adapter_config.json"
     if not config_path.is_file():
@@ -42,6 +48,9 @@ def main():
     base_revision = BASE_REVISIONS.get(base_model)
     if base_revision is None:
         parser.error(f"adapter base model is not pinned here: {base_model}")
+    system_prompt = args.system_prompt
+    if system_prompt is None:
+        system_prompt = NEMO_SYSTEM_PROMPT if base_model == NEMO_BASE_MODEL else SYSTEM_PROMPT
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
 
@@ -92,7 +101,7 @@ def main():
             continue
         if not prompt:
             continue
-        messages = [{"role": "system", "content": args.system_prompt}, *history,
+        messages = [{"role": "system", "content": system_prompt}, *history,
                     {"role": "user", "content": prompt}]
         inputs = prepare_chat_inputs(tokenizer, messages, base_model)
         input_device = model.get_input_embeddings().weight.device
