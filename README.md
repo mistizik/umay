@@ -8,9 +8,17 @@ The only locally recovered conversational adapter is an experimental LoRA pilot 
 
 ## Experimental 4B training
 
-`train_umay_4b_sft_qlora.py` runs bounded QLoRA on `Qwen/Qwen3.5-4B-Base` revision `1001bb4d826a52d1f399e183466143f4da7b741b`. It accepts either the pinned Daily Dialogues preparation or the bilingual Umay 1.0 candidate manifest. The bilingual candidate is quarantined pending human language and rights review; training it does not clear those gates. Defaults are deliberately limited to 32 examples and 4 steps. Keep resulting adapters and datasets private and out of Git.
+`train_umay_4b_sft_qlora.py` runs bounded QLoRA on `Qwen/Qwen3.5-4B-Base` revision `1001bb4d826a52d1f399e183466143f4da7b741b`. It rejects quarantined candidates and requires reviewed, explicitly approved data for corpus training. No current candidate is approved by this change. A manifest digest may be allowlisted only after documented independent human quality and rights review, not by relabeling a manifest. Defaults are deliberately limited to 32 examples and 4 steps. Keep resulting adapters and datasets private and out of Git.
 
-Example, after preparing an approved local dataset and installing the training dependencies:
+Check the synthetic input path without CUDA or training dependencies:
+
+```sh
+python train_umay_4b_sft_qlora.py --synthetic-smoke --preflight
+```
+
+For a GPU smoke, omit `--preflight` and add `--output-dir` pointing to a private location. That run does not evaluate chat quality.
+
+Example after independent data approval and installing the training dependencies:
 
 ```sh
 python train_umay_4b_sft_qlora.py \

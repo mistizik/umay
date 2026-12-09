@@ -12,6 +12,8 @@ from pathlib import Path
 MODEL = "Qwen/Qwen3.5-4B-Base"
 REVISION = "1001bb4d826a52d1f399e183466143f4da7b741b"
 DATASET = "3nesdeniz/turkish-daily-dialogues-5k"
+# Add a digest only after documented human quality and rights review.
+APPROVED_MANIFEST_SHA256 = frozenset()
 
 
 def sha256(path):
@@ -93,7 +95,76 @@ def prepared_splits(prepared, manifest):
     return paths, hashes, identity
 
 
-def main():
+def select_synthetic_smoke():
+    def example(question, answer):
+        return {"messages": [{"role": "user", "content": question},
+                             {"role": "assistant", "content": answer}]}
+    train = [example("Bir haftada kaç gün var?", "Bir haftada yedi gün var.")]
+    evaluation = [example("How many minutes are in an hour?", "There are sixty minutes in an hour.")]
+    hashes = {split: hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+              for split, rows in (("train", train), ("eval", evaluation))}
+    return train, evaluation, hashes, {"dataset": "builtin-synthetic-smoke-v1"}
+
+
+def reviewed_training_inputs(prepared):
+    prepared = prepared.resolve(strict=True)
+
+    def checked(path):
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(prepared) or any("quarantine" in x.casefold() for x in path.parts):
+            raise ValueError("quarantined or out-of-directory data cannot be used for training")
+        return path
+
+    checked(prepared)
+    manifest_bytes = checked(prepared / "manifest.json").read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() not in APPROVED_MANIFEST_SHA256:
+        raise ValueError("training requires reviewed, explicitly approved prepared data; use --synthetic-smoke to test hardware")
+    manifest = json.loads(manifest_bytes)
+    if (not isinstance(manifest, dict) or manifest.get("status") != "approved_daily_dialogues_sft"
+            or manifest.get("dataset") != DATASET
+            or manifest.get("revision") != "ed5f958a1e0d115c74f74e5cdde692ec80e594c0"):
+        raise ValueError("training requires reviewed, explicitly approved prepared data; use --synthetic-smoke to test hardware")
+    for name in ("train.jsonl", "eval.jsonl"):
+        checked(prepared / name)
+    paths, hashes, identity = prepared_splits(prepared, manifest)
+    return prepared, paths, hashes, identity
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--prepared-dir", type=Path)
+    source.add_argument("--synthetic-smoke", action="store_true")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--allocator-cap-gib", type=float, default=7.75)
+    parser.add_argument("--max-length", type=int, default=2048)
+    parser.add_argument("--train-limit", type=int, default=32)
+    parser.add_argument("--eval-limit", type=int, default=32)
+    parser.add_argument("--max-steps", type=int, default=4)
+    parser.add_argument("--eval-examples", type=int, default=16)
+    parser.add_argument("--loss-chunk-tokens", type=int, default=16)
+    args = parser.parse_args(argv)
+    if min(args.allocator_cap_gib, args.max_length, args.train_limit, args.eval_limit,
+           args.max_steps, args.eval_examples, args.loss_chunk_tokens) < 1:
+        parser.error("all limits must be positive")
+
+    if not args.preflight and args.output_dir is None:
+        parser.error("--output-dir is required unless --preflight is set")
+    try:
+        if args.synthetic_smoke:
+            train_rows, eval_rows, hashes, identity = select_synthetic_smoke()
+        else:
+            prepared, paths, hashes, identity = reviewed_training_inputs(args.prepared_dir)
+            if not args.preflight:
+                train_rows = read_rows(prepared / paths["train"])
+                eval_rows = read_rows(prepared / paths["eval"])
+    except (OSError, KeyError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.preflight:
+        print(json.dumps({"status": "data_preflight_passed", **identity, "sha256": hashes}))
+        return
+
     import torch
     import torch.nn.functional as F
     import transformers
@@ -104,29 +175,8 @@ def main():
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoTokenizer, BitsAndBytesConfig, Qwen3_5ForCausalLM
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prepared-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--allocator-cap-gib", type=float, default=7.75)
-    parser.add_argument("--max-length", type=int, default=2048)
-    parser.add_argument("--train-limit", type=int, default=32)
-    parser.add_argument("--eval-limit", type=int, default=32)
-    parser.add_argument("--max-steps", type=int, default=4)
-    parser.add_argument("--eval-examples", type=int, default=16)
-    parser.add_argument("--loss-chunk-tokens", type=int, default=16)
-    args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
-    if min(args.allocator_cap_gib, args.max_length, args.train_limit, args.eval_limit,
-           args.max_steps, args.eval_examples, args.loss_chunk_tokens) < 1:
-        parser.error("all limits must be positive")
-
-    prepared = args.prepared_dir
-    manifest = json.loads((prepared / "manifest.json").read_text(encoding="utf-8"))
-    try:
-        paths, hashes, identity = prepared_splits(prepared, manifest)
-    except (KeyError, ValueError) as exc:
-        parser.error(str(exc))
 
     random.seed(42)
     torch.manual_seed(42)
@@ -139,8 +189,6 @@ def main():
     if not tokenizer.chat_template:
         parser.error("pinned base tokenizer has no chat template")
 
-    train_rows = read_rows(prepared / paths["train"])
-    eval_rows = read_rows(prepared / paths["eval"])
     random.Random(42).shuffle(train_rows)
     train_rows, eval_rows = train_rows[:args.train_limit], eval_rows[:args.eval_limit]
     train = [x for row in train_rows if (x := encode_conversation(row["messages"], tokenizer, args.max_length))]
@@ -235,7 +283,7 @@ def main():
     model.save_pretrained(adapter, safe_serialization=True)
     tokenizer.save_pretrained(adapter)
     report = {
-        "status": "bounded_sft_pilot_completed",
+        "status": "synthetic_hardware_smoke_completed" if args.synthetic_smoke else "bounded_sft_pilot_completed",
         "model": MODEL, "model_revision": REVISION,
         **identity,
         "training_data_sha256": hashes["train"],
@@ -253,7 +301,7 @@ def main():
         "elapsed_seconds": round(time.time() - started, 1),
         "limitations": [
             "QLoRA on a pretrained base is an adapter experiment, not a from-scratch Umay model.",
-            "The 7.75-GiB allocator cap is simulated on a larger Kaggle T4, not a physical 8-GiB RTX 4060.",
+            "The allocator cap is not a substitute for physical VRAM measurement.",
             "Same-source masked loss does not establish human-rated chat quality or generalization.",
             "The bilingual candidate remains quarantined pending human language review and rights/attribution review.",
         ],

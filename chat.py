@@ -43,13 +43,23 @@ def main():
     if not torch.cuda.is_available():
         parser.error("CUDA is required for the pinned quantized base model")
     tokenizer = AutoTokenizer.from_pretrained(args.adapter_dir)
-    model = AutoModelForCausalLM.from_pretrained(
+    loader, quantization = AutoModelForCausalLM, {}
+    if base_model == "Qwen/Qwen3.5-4B-Base":
+        from transformers import BitsAndBytesConfig, Qwen3_5ForCausalLM
+
+        loader = Qwen3_5ForCausalLM
+        quantization["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+    model = loader.from_pretrained(
         base_model,
         revision=base_revision,
         torch_dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
         device_map="auto",
         attn_implementation="sdpa",
+        **quantization,
     )
     model = PeftModel.from_pretrained(model, args.adapter_dir, is_trainable=False)
     model.eval()
