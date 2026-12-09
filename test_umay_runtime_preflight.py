@@ -60,6 +60,7 @@ class ChatLoaderTests(unittest.TestCase):
         self.assertEqual(loader.call_args.args, (model,))
         self.assertEqual(loader.call_args.kwargs["revision"], chat.BASE_REVISIONS[model])
         self.assertIs(loader.call_args.kwargs["quantization_config"], tr.BitsAndBytesConfig.return_value)
+        self.assertIs(loader.call_args.kwargs["use_kernels"], False)
         tr.AutoModelForCausalLM.from_pretrained.assert_not_called()
 
     def test_prequantized_mistral_keeps_existing_loader(self):
@@ -69,4 +70,5 @@ class ChatLoaderTests(unittest.TestCase):
         self.assertEqual(loader.call_args.args, (model,))
         self.assertEqual(loader.call_args.kwargs["revision"], chat.BASE_REVISIONS[model])
         self.assertNotIn("quantization_config", loader.call_args.kwargs)
+        self.assertNotIn("use_kernels", loader.call_args.kwargs)
         tr.BitsAndBytesConfig.assert_not_called()

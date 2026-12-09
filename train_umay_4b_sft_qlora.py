@@ -206,6 +206,7 @@ def main(argv=None):
     model = Qwen3_5ForCausalLM.from_pretrained(
         MODEL, revision=REVISION, quantization_config=quant, torch_dtype=torch.bfloat16,
         device_map={"": "cuda:0"}, low_cpu_mem_usage=True, attn_implementation="sdpa",
+        use_kernels=False,  # Keep optional Hub kernels out of the offline baseline.
     )
     model.config.use_cache = False
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
