@@ -18,6 +18,18 @@ python train_umay_12b_qlora.py --prepared-dir /path/to/prepared-candidate --pref
 
 A GPU run requires an explicit `--max-steps` and a new private `--work-dir`. The manifest check establishes file integrity. Review the chosen data before training. The 128k configuration and general bilingual chat remain unverified.
 
+## Experimental 9B loading
+
+Use a GPU with more VRAM to serialize the pinned Qwen3.5-9B-Base revision in NF4. Move the private checkpoint directory to the target machine and verify it before measuring the GPU load.
+
+```sh
+python umay_9b_nf4.py prepare /path/to/new-private-checkpoint
+python umay_9b_nf4.py inspect /path/to/private-checkpoint
+python umay_9b_nf4.py probe /path/to/private-checkpoint --allocator-cap-gib 7.75
+```
+
+The previous 8 GiB test exhausted memory during BF16-to-NF4 conversion. The new probe uses an already quantized checkpoint and reports allocated and reserved GPU memory. It has yet to run on CUDA. This probe measures loading only.
+
 ## Experimental 4B training
 
 `train_umay_4b_sft_qlora.py` runs bounded QLoRA on `Qwen/Qwen3.5-4B-Base` revision `1001bb4d826a52d1f399e183466143f4da7b741b`. Approval for the private stock-card pilot covered that pilot's inputs and settings. The broader bilingual corpus is still a candidate. Defaults are limited to 32 examples and 4 steps. Keep adapters and datasets private and out of Git.
