@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Plan or explicitly run one offline Umay trainer stage on MOTHERPC.
+
+Run history is stage metadata, not an optimizer checkpoint. An interrupted
+run is never resumed by this helper; inspect it before choosing a new output.
+"""
+
+import argparse
+import contextlib
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+import train_umay_4b_sft_qlora as trainer
+
+
+TRAINER = Path(trainer.__file__).resolve()
+D_DRIVE = Path("/mnt/d")
+GIB = 2**30
+
+
+class StageError(ValueError):
+    """The run did not satisfy a preparation or execution condition."""
+
+
+def cli_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--synthetic-smoke", action="store_true", help="exactly one synthetic optimizer step")
+    source.add_argument("--prepared-dir", type=Path, help="trainer-approved corpus; never auto-approved")
+    parser.add_argument("--output-dir", type=Path, required=True, help="new, private directory outside Git")
+    parser.add_argument("--hf-cache", type=Path, help="D:-backed Hugging Face hub cache; required to execute")
+    parser.add_argument("--allocator-cap-gib", type=float, default=6.50)
+    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--train-limit", type=int)
+    parser.add_argument("--eval-limit", type=int)
+    parser.add_argument("--execute", action="store_true", help="explicitly launch; default is read-only planning")
+    args = parser.parse_args(argv)
+    defaults = (1, 1, 1) if args.synthetic_smoke else (4, 32, 16)
+    for name, fallback in zip(("max_steps", "train_limit", "eval_limit"), defaults):
+        value = getattr(args, name)
+        setattr(args, name, fallback if value is None else value)
+    if not math.isfinite(args.allocator_cap_gib) or not 1 <= args.allocator_cap_gib <= 7.75:
+        parser.error("allocator cap must be finite and between 1 and 7.75 GiB")
+    if min(args.max_steps, args.train_limit, args.eval_limit, args.max_length) < 1:
+        parser.error("steps, example counts and context limit must be positive")
+    if args.synthetic_smoke and (args.max_steps, args.train_limit, args.eval_limit) != (1, 1, 1):
+        parser.error("synthetic smoke requires one step, one training row and one evaluation row")
+    if args.execute and args.hf_cache is None:
+        parser.error("--execute requires --hf-cache on MOTHERPC's D: drive")
+    return parser, args
+
+
+def inside_git(path):
+    return any((parent / ".git").exists() for parent in (path, *path.parents))
+
+
+def build_plan(args):
+    output = args.output_dir.resolve()
+    if output.exists() or output.is_symlink() or args.output_dir.is_symlink():
+        raise StageError("output already exists; never reuse a prior run directory")
+    if inside_git(output):
+        raise StageError("keep model outputs outside Git checkouts")
+    if args.synthetic_smoke:
+        _, _, hashes, identity = trainer.select_synthetic_smoke()
+        source, manifest_sha = ["--synthetic-smoke"], None
+    else:
+        prepared, _, hashes, identity = trainer.reviewed_training_inputs(args.prepared_dir)
+        manifest_sha = trainer.sha256(prepared / "manifest.json")
+        if manifest_sha not in trainer.APPROVED_MANIFEST_SHA256:
+            raise StageError("manifest changed since data preflight")
+        source = ["--prepared-dir", str(prepared)]
+    command = [
+        sys.executable, str(TRAINER), *source, "--output-dir", str(output),
+        "--allocator-cap-gib", str(args.allocator_cap_gib), "--max-length", str(args.max_length),
+        "--max-steps", str(args.max_steps), "--train-limit", str(args.train_limit),
+        "--eval-limit", str(args.eval_limit), "--eval-examples", str(args.eval_limit),
+    ]
+    return {
+        "schema": "umay-train-stage-v1", "status": "planned",
+        "mode": "synthetic_smoke" if args.synthetic_smoke else "reviewed_corpus",
+        "model": trainer.MODEL, "model_revision": trainer.REVISION,
+        "trainer_sha256": trainer.sha256(TRAINER),
+        "input": identity, "manifest_sha256": manifest_sha, "split_sha256": hashes,
+        "target": "MOTHERPC / WSL / RTX 4060", "offline": True, "auto_resume": False,
+        "output_dir": str(output), "hf_cache": str(args.hf_cache.resolve()) if args.hf_cache else None,
+        "allocator_cap_gib": args.allocator_cap_gib, "sequence_length_limit": args.max_length,
+        "max_steps": args.max_steps, "command": command,
+    }
+
+
+def check_motherpc():
+    if "microsoft" not in platform.release().casefold():
+        raise StageError("execute only from MOTHERPC's WSL; no fallback machine or automatic restart")
+    try:
+        host = subprocess.run(
+            ["/mnt/c/Windows/System32/hostname.exe"], check=True,
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StageError("could not verify Windows host; stop without retrying") from exc
+    if host.casefold() != "motherpc":
+        raise StageError("Windows host is not MOTHERPC; stop without retrying")
+
+
+def check_cached_model(cache):
+    model_root = cache / ("models--" + trainer.MODEL.replace("/", "--"))
+    snapshot = model_root / "snapshots" / trainer.REVISION
+
+    def present(name):
+        path = snapshot / name
+        if (
+            not isinstance(name, str) or not name or Path(name).name != name
+            or not path.resolve().is_relative_to(model_root)
+            or not path.is_file() or not path.stat().st_size
+        ):
+            raise StageError("pinned offline snapshot incomplete or outside its cache")
+        return path
+
+    index = json.loads(present("model.safetensors.index.json").read_text(encoding="utf-8"))
+    mapping = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(mapping, dict) or not mapping or not all(isinstance(x, str) for x in mapping.values()):
+        raise StageError("invalid pinned weight index")
+    for name in (*sorted(set(mapping.values())), "config.json", "tokenizer.json", "tokenizer_config.json"):
+        present(name)
+
+
+def gpu_lock_path():
+    return Path(tempfile.gettempdir()) / "umay-qwen-nf4-cuda0.lock"
+
+
+@contextlib.contextmanager
+def exclusive_gpu():
+    lock = gpu_lock_path()
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise StageError("4060 lock exists; verify active or stale ownership manually") from exc
+    created = lock.lstat()
+    try:
+        yield
+    finally:
+        try:
+            current = lock.lstat()
+        except FileNotFoundError:
+            current = None
+        if current and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+            lock.rmdir()
+
+def check_device(cap):
+    try:
+        import torch
+    except ImportError as exc:
+        raise StageError("the existing CUDA Python environment is not available") from exc
+    if not torch.cuda.is_available() or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 4060":
+        raise StageError("physical RTX 4060 is unavailable at cuda:0; stop without retrying")
+    free, total = torch.cuda.mem_get_info(0)
+    if not torch.cuda.is_bf16_supported() or not 7.75 <= total / GIB <= 8.25 or free / GIB < cap:
+        raise StageError("RTX 4060 does not have the required BF16 support or free VRAM")
+    return {"name": torch.cuda.get_device_name(0), "free_gib": round(free / GIB, 3),
+            "total_gib": round(total / GIB, 3)}
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def write_checkpoint(output, state):
+    temporary = output / ".train-stage.tmp"
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(state, file, ensure_ascii=False, sort_keys=True, indent=2)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(output / "train-stage.json")
+
+
+def verify_run(output, plan):
+    report_path = output / "pilot-report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    status = (
+        "synthetic_hardware_smoke_completed" if plan["mode"] == "synthetic_smoke"
+        else "bounded_sft_pilot_completed"
+    )
+    adapter = output / "adapter" / "adapter_model.safetensors"
+    if not isinstance(report, dict):
+        raise StageError("trainer report is not a JSON object")
+    steps = report.get("optimizer_steps")
+    if (
+        report.get("status") != status or report.get("model") != plan["model"]
+        or report.get("model_revision") != plan["model_revision"]
+        or report.get("training_data_sha256") != plan["split_sha256"]["train"]
+        or report.get("evaluation_data_sha256") != plan["split_sha256"]["eval"]
+        or type(steps) is not int or not 1 <= steps <= plan["max_steps"]
+        or not adapter.is_file() or not adapter.stat().st_size
+    ):
+        raise StageError("trainer outputs do not match the plan")
+    return {"optimizer_steps": steps, "report_sha256": trainer.sha256(report_path),
+            "adapter_sha256": trainer.sha256(adapter)}
+
+
+def execute(plan):
+    output = Path(plan["output_dir"])
+    cache = Path(plan["hf_cache"])
+    if not all(path != D_DRIVE and path.is_relative_to(D_DRIVE) for path in (output, cache)):
+        raise StageError("model cache and private output must both be on D:")
+    if not output.parent.is_dir():
+        raise StageError("private output parent must already exist")
+    check_motherpc()
+    check_cached_model(cache)
+    with exclusive_gpu():
+        gpu = check_device(plan["allocator_cap_gib"])
+        output.mkdir(mode=0o700)
+        state = {**plan, "gpu": gpu, "status": "running", "started_at": utc_now()}
+        write_checkpoint(output, state)
+        env = {
+            **os.environ, "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_HUB_CACHE": str(cache), "HF_HOME": str(cache.parent),
+        }
+        try:
+            result = subprocess.run(plan["command"], env=env)
+            if result.returncode:
+                raise StageError(f"trainer exited with status {result.returncode}; no automatic retry")
+            state = {**state, **verify_run(output, plan), "status": "completed"}
+        except KeyboardInterrupt:
+            state = {**state, "status": "interrupted", "error": "manual review required"}
+            raise
+        except Exception as exc:
+            state = {**state, "status": "failed", "error": str(exc)}
+            raise
+        finally:
+            write_checkpoint(output, {**state, "finished_at": utc_now()})
+
+
+def main(argv=None):
+    parser, args = cli_args(argv)
+    try:
+        plan = build_plan(args)
+        if args.execute:
+            execute(plan)
+        else:
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
+    except (OSError, KeyError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
