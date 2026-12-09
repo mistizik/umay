@@ -22,6 +22,24 @@ class FakeTokenizer:
 
 
 class Umay12BQloraPreparationTests(unittest.TestCase):
+    def test_mistral_folds_system_into_last_user_without_supervising_it(self):
+        class NemoTokenizer(FakeTokenizer):
+            def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+                if messages[0]["role"] == "system":
+                    system, *messages = messages
+                    if add_generation_prompt:
+                        messages[-1] = {**messages[-1], "content": system["content"] + "\n\n" + messages[-1]["content"]}
+                return super().apply_chat_template(messages, tokenize, add_generation_prompt)
+
+        original = [{"role": role, "content": text} for role, text in (
+            ("system", "S"), ("user", "A"), ("assistant", "B"), ("user", "C"), ("assistant", "D"))]
+        tokens, labels = encode_conversation(original, NemoTokenizer(), 128)
+        self.assertEqual(tokens.count(ord("S")), 1)
+        self.assertGreater(tokens.index(ord("S")), tokens.index(ord("B")))
+        self.assertEqual(labels[tokens.index(ord("S"))], -100)
+        self.assertEqual([x for x in labels if x in (ord("B"), ord("D"))], [ord("B"), ord("D")])
+        self.assertEqual(original[3]["content"], "C")
+
     def test_masks_prompt_but_keeps_assistant_eos(self):
         ids, labels = encode_pair([1, 2], [1, 2, 9, 3], 8)
         self.assertEqual(ids, [1, 2, 9, 3])

@@ -51,6 +51,24 @@ def encode_pair(prompt, full, max_length):
 
 def encode_conversation(messages, tokenizer, max_length):
     """Train only on assistant turns while preserving all prior dialogue context."""
+    if messages and messages[0].get("role") == "system":
+        # Pinned NeMo inserts the system text at the last user turn only during generation.
+        original = messages
+        messages = list(original[1:])
+        last_user = next((i for i in range(len(messages) - 1, -1, -1)
+                          if messages[i].get("role") == "user"), None)
+        if last_user is None:
+            raise ValueError("system message requires a user turn")
+        messages[last_user] = {**messages[last_user],
+                               "content": original[0]["content"] + "\n\n" + messages[last_user]["content"]}
+        native = token_ids(tokenizer.apply_chat_template(
+            original[:last_user + 2], tokenize=True, add_generation_prompt=True
+        ))
+        folded = token_ids(tokenizer.apply_chat_template(
+            messages[:last_user + 1], tokenize=True, add_generation_prompt=True
+        ))
+        if native != folded:
+            raise ValueError("folded system prompt differs from native generation prompt")
     full = token_ids(tokenizer.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=False
     ))
