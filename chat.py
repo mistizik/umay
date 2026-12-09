@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 
 
+QWEN_BASE_MODEL = "Qwen/Qwen3.5-4B-Base"
 BASE_REVISIONS = {
     "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit": "a8e82a934394c6858f5ee545fa55e1e8cc67065f",
-    "Qwen/Qwen3.5-4B-Base": "1001bb4d826a52d1f399e183466143f4da7b741b",
+    QWEN_BASE_MODEL: "1001bb4d826a52d1f399e183466143f4da7b741b",
 }
 SYSTEM_PROMPT = (
     "You are Umay, a Turkish-English conversational assistant. Reply in the user's "
@@ -16,6 +17,14 @@ SYSTEM_PROMPT = (
     "invent facts when you do not know or are unsure; state uncertainty honestly. "
     "Ask a brief clarifying question when the request is ambiguous."
 )
+
+
+def prepare_chat_inputs(tokenizer, messages, base_model):
+    template_options = {"enable_thinking": False} if base_model == QWEN_BASE_MODEL else {}
+    return tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True,
+        return_tensors="pt", return_dict=True, **template_options,
+    )
 
 
 def main():
@@ -44,7 +53,7 @@ def main():
         parser.error("CUDA is required for the pinned quantized base model")
     tokenizer = AutoTokenizer.from_pretrained(args.adapter_dir)
     loader, quantization = AutoModelForCausalLM, {}
-    if base_model == "Qwen/Qwen3.5-4B-Base":
+    if base_model == QWEN_BASE_MODEL:
         from transformers import BitsAndBytesConfig, Qwen3_5ForCausalLM
 
         loader = Qwen3_5ForCausalLM
@@ -82,10 +91,7 @@ def main():
             continue
         messages = [{"role": "system", "content": args.system_prompt}, *history,
                     {"role": "user", "content": prompt}]
-        inputs = tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True,
-            return_tensors="pt", return_dict=True,
-        )
+        inputs = prepare_chat_inputs(tokenizer, messages, base_model)
         input_device = model.get_input_embeddings().weight.device
         inputs = {key: value.to(input_device) for key, value in inputs.items()}
         with torch.inference_mode():
