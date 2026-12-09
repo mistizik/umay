@@ -193,6 +193,11 @@ def main(argv=None):
     elif manifest.get("dataset") == "3nesdeniz/turkish-daily-dialogues-5k":
         selected = manifest["selected"]
         dataset_license = manifest["dataset_license_claim"]
+    elif manifest.get("dataset") == "mistizik/umay-bilingual-nemo-short":
+        if not (args.preflight or args.tokenizer_preflight):
+            parser.error("the bilingual NeMo candidate is pending review; only preflight is available")
+        selected = manifest["selected"]
+        dataset_license = manifest["dataset_license_claim"]
     else:
         parser.error("prepared data is not a recognized, pinned Turkish SFT candidate")
     for path, key in ((train_path, "train_sha256"), (eval_path, "eval_sha256")):
