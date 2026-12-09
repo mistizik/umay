@@ -8,6 +8,16 @@ Model loading, training, and chat code for Mistizik's Umay experiments. Dataset 
 
 The earlier 12B LoRA pilot used `unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit` at revision `a8e82a934394c6858f5ee545fa55e1e8cc67065f`. Human review of the pilot's 12 sample answers found awkward Turkish and unreliable answers.
 
+## Experimental 12B training
+
+`train_umay_12b_qlora.py` contains the short-context Mistral NeMo reproduction path. Verify an existing candidate's manifest and split hashes without CUDA:
+
+```sh
+python train_umay_12b_qlora.py --prepared-dir /path/to/prepared-candidate --preflight
+```
+
+A GPU run requires an explicit `--max-steps` and a new private `--work-dir`. The manifest check establishes file integrity. Review the chosen data before training. The 128k configuration and general bilingual chat remain unverified.
+
 ## Experimental 4B training
 
 `train_umay_4b_sft_qlora.py` runs bounded QLoRA on `Qwen/Qwen3.5-4B-Base` revision `1001bb4d826a52d1f399e183466143f4da7b741b`. Approval for the private stock-card pilot covered that pilot's inputs and settings. The broader bilingual corpus is still a candidate. Defaults are limited to 32 examples and 4 steps. Keep adapters and datasets private and out of Git.
