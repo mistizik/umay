@@ -73,6 +73,9 @@ def main():
     )
     model = PeftModel.from_pretrained(model, args.adapter_dir, is_trainable=False)
     model.eval()
+    stop = {}
+    if base_model == QWEN_BASE_MODEL:
+        stop["eos_token_id"] = [tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")]
     history = []
     print("Umay deneysel sohbeti hazır. /reset temizler, /exit çıkar.")
     while True:
@@ -101,6 +104,7 @@ def main():
                 do_sample=False,
                 use_cache=True,
                 pad_token_id=tokenizer.eos_token_id,
+                **stop,
             )
         answer = tokenizer.decode(output[0, inputs["input_ids"].shape[-1]:],
                                   skip_special_tokens=True).strip()

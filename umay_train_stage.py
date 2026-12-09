@@ -12,7 +12,6 @@ import json
 import math
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 import tempfile
@@ -21,6 +20,7 @@ import train_umay_4b_sft_qlora as trainer
 
 
 TRAINER = Path(trainer.__file__).resolve()
+NATURAL72_GATE = Path(trainer.natural72_gate.__file__).resolve()
 D_DRIVE = Path("/mnt/d")
 GIB = 2**30
 LIMIT_KEYS = ("max_steps", "max_length", "train_limit", "eval_limit",
@@ -58,7 +58,7 @@ def cli_args(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic-smoke", action="store_true", help="exactly one synthetic optimizer step")
     source.add_argument("--prepared-dir", type=Path, help="trainer-approved corpus; never auto-approved")
-    parser.add_argument("--review-record", type=Path, help="separate private review_gate.json for a reviewed pilot")
+    parser.add_argument("--review-record", type=Path, help="separate private review_gate.json or natural72-review.json")
     parser.add_argument("--output-dir", type=Path, required=True, help="new, private directory outside Git")
     parser.add_argument("--hf-cache", type=Path, help="D:-backed Hugging Face hub cache; required to execute")
     parser.add_argument("--allocator-cap-gib", type=float, default=6.50)
@@ -134,6 +134,8 @@ def build_plan(args):
         "mode": "synthetic_smoke" if args.synthetic_smoke else "reviewed_corpus",
         "model": trainer.MODEL, "model_revision": trainer.REVISION,
         "trainer_sha256": trainer.sha256(TRAINER),
+        **({"natural72_gate_sha256": trainer.sha256(NATURAL72_GATE)}
+           if identity["dataset"] == trainer.natural72_gate.SCHEMA else {}),
         "input": identity, "manifest_sha256": manifest_sha, "review_sha256": review_sha,
         "split_sha256": hashes, "limits": limits,
         "target": "MOTHERPC / WSL / RTX 4060", "offline": True, "auto_resume": False,
@@ -144,17 +146,10 @@ def build_plan(args):
 
 
 def check_motherpc():
-    if "microsoft" not in platform.release().casefold():
-        raise StageError("execute only from MOTHERPC's WSL; no fallback machine or automatic restart")
     try:
-        host = subprocess.run(
-            ["/mnt/c/Windows/System32/hostname.exe"], check=True,
-            capture_output=True, text=True, timeout=5,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise StageError("could not verify Windows host; stop without retrying") from exc
-    if host.casefold() != "motherpc":
-        raise StageError("Windows host is not MOTHERPC; stop without retrying")
+        trainer.check_motherpc()
+    except ValueError as exc:
+        raise StageError(str(exc)) from exc
 
 
 def check_cached_model(cache):
@@ -269,6 +264,7 @@ def verify_run(output, plan):
     if not isinstance(report, dict):
         raise StageError("trainer report is not a JSON object")
     steps = report.get("optimizer_steps")
+    natural72 = "natural72_gate_sha256" in plan
     if (
         report.get("status") != status or report.get("model") != plan["model"]
         or report.get("model_revision") != plan["model_revision"]
@@ -277,6 +273,8 @@ def verify_run(output, plan):
         or any(plan.get(key) is not None and report.get(key) != plan[key]
                for key in ("manifest_sha256", "review_sha256"))
         or type(steps) is not int or not 1 <= steps <= plan["max_steps"]
+        or (natural72 and (steps != plan["max_steps"]
+                           or any(report.get(key) != value for key, value in plan["input"].items())))
         or not adapter.is_file() or not adapter.stat().st_size
     ):
         raise StageError("trainer outputs do not match the plan")
@@ -296,6 +294,9 @@ def execute(plan):
     with exclusive_gpu():
         if trainer.sha256(TRAINER) != plan["trainer_sha256"]:
             raise StageError("trainer changed since planning")
+        if ("natural72_gate_sha256" in plan
+                and trainer.sha256(NATURAL72_GATE) != plan["natural72_gate_sha256"]):
+            raise StageError("natural72 gate changed since planning")
         gpu = check_device(plan["allocator_cap_gib"])
         output.mkdir(mode=0o700)
         state = {**plan, "gpu": gpu, "status": "running", "started_at": utc_now()}

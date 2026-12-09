@@ -109,7 +109,8 @@ class TrainStageTests(unittest.TestCase):
             _, args = stage.cli_args(["--synthetic-smoke", "--output-dir", str(root / "new"),
                                       "--hf-cache", str(root / "cache")])
             plan = stage.build_plan(args)
-            with (patch.object(stage, "D_DRIVE", root), patch.object(stage.platform, "release", return_value="linux"),
+            with (patch.object(stage, "D_DRIVE", root),
+                  patch.object(stage.trainer.platform, "release", return_value="linux"),
                   patch.object(stage.subprocess, "run") as run):
                 with self.assertRaisesRegex(stage.StageError, "only from MOTHERPC"):
                     stage.execute(plan)

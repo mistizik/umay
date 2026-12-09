@@ -5,12 +5,16 @@ import argparse
 import hashlib
 import json
 import math
+import platform
 import random
 import re
+import subprocess
 import time
 import unicodedata
 from collections import Counter
 from pathlib import Path
+
+import natural72_gate
 
 
 MODEL = "Qwen/Qwen3.5-4B-Base"
@@ -100,6 +104,25 @@ def encode_conversation(messages, tokenizer, max_length):
     ]
     full, labels = full[:max_length], labels[:max_length]
     return {"input_ids": full, "labels": labels} if any(x != -100 for x in labels) else None
+
+
+def encode_splits(train_rows, eval_rows, tokenizer, max_length, *, require_complete=False):
+    limit = None if require_complete else max_length
+    splits = [
+        [item for row in rows if (item := encode_conversation(row["messages"], tokenizer, limit))]
+        for rows in (train_rows, eval_rows)
+    ]
+    if require_complete:
+        if (len(splits[0]), len(splits[1])) != (len(train_rows), len(eval_rows)):
+            raise ValueError("natural72 requires assistant supervision in every selected row")
+        train_over, monitor_over = (
+            sum(len(item["input_ids"]) > max_length for item in split) for split in splits
+        )
+        if train_over or monitor_over:
+            raise ValueError(
+                f"natural72 exceeds {max_length} tokens in {train_over} TRAIN and {monitor_over} MONITOR rows"
+            )
+    return splits
 
 
 def prepared_splits(prepared, manifest):
@@ -314,6 +337,11 @@ def reviewed_training_inputs_with_rows(prepared, review_record=None, limits=None
         if supplied.absolute() != prepared or manifest_file.is_symlink():
             raise ValueError("workshop paths must not use symlinks or indirect paths")
         return reviewed_workshop_inputs(prepared, manifest_bytes, manifest_sha, review_record, limits)
+    if review_record is not None and Path(review_record).name == natural72_gate.REVIEW_NAME:
+        (prepared, _, hashes, identity), rows = natural72_gate.reviewed_inputs(
+            supplied, review_record, limits, model=MODEL, revision=REVISION,
+        )
+        return (prepared, {"train": "train.jsonl", "eval": "monitor.jsonl"}, hashes, identity), rows
     if review_record is not None or manifest_sha not in APPROVED_MANIFEST_SHA256:
         raise ValueError(TRAINING_NOT_APPROVED)
     manifest = private_json(manifest_bytes, "prepared data manifest")
@@ -332,13 +360,27 @@ def reviewed_training_inputs(prepared, review_record=None, limits=None):
     return metadata
 
 
+def check_motherpc():
+    if "microsoft" not in platform.release().casefold():
+        raise ValueError("execute only from MOTHERPC's WSL; no fallback machine or automatic restart")
+    try:
+        host = subprocess.run(
+            ["/mnt/c/Windows/System32/hostname.exe"], check=True,
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("could not verify Windows host; stop without retrying") from exc
+    if host.casefold() != "motherpc":
+        raise ValueError("Windows host is not MOTHERPC; stop without retrying")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--prepared-dir", type=Path)
     source.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--review-record", type=Path, help="private review_gate.json outside the workshop data directory")
+    parser.add_argument("--review-record", type=Path, help="separate private review_gate.json or natural72-review.json")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--allocator-cap-gib", type=float, default=7.75)
     parser.add_argument("--max-length", type=int, default=2048)
@@ -364,11 +406,11 @@ def main(argv=None):
             limits = {key: getattr(args, key) for key in
                       ("max_steps", "max_length", "train_limit", "eval_limit",
                        "eval_examples", "loss_chunk_tokens", "allocator_cap_gib")}
-            (prepared, paths, hashes, identity), workshop_rows = reviewed_training_inputs_with_rows(
+            (prepared, paths, hashes, identity), verified_rows = reviewed_training_inputs_with_rows(
                 args.prepared_dir, args.review_record, limits
             )
-            if workshop_rows is not None:
-                train_rows, eval_rows = workshop_rows
+            if verified_rows is not None:
+                train_rows, eval_rows = verified_rows
             elif not args.preflight:
                 train_rows = read_rows(prepared / paths["train"])
                 eval_rows = read_rows(prepared / paths["eval"])
@@ -377,6 +419,13 @@ def main(argv=None):
     if args.preflight:
         print(json.dumps({"status": "data_preflight_passed", **identity, "sha256": hashes}))
         return
+
+    natural72 = identity["dataset"] == natural72_gate.SCHEMA
+    if natural72:
+        try:
+            check_motherpc()
+        except ValueError as exc:
+            parser.error(str(exc))
 
     import torch
     import torch.nn.functional as F
@@ -390,6 +439,8 @@ def main(argv=None):
 
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
+    if natural72 and transformers.__version__ != natural72_gate.TRANSFORMERS_VERSION:
+        parser.error(f"natural72 requires Transformers {natural72_gate.TRANSFORMERS_VERSION}")
 
     random.seed(42)
     torch.manual_seed(42)
@@ -398,14 +449,18 @@ def main(argv=None):
     if fraction > 1:
         parser.error("allocator cap exceeds physical GPU memory")
     torch.cuda.set_per_process_memory_fraction(fraction, 0)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION, local_files_only=natural72)
     if not tokenizer.chat_template:
         parser.error("pinned base tokenizer has no chat template")
 
     random.Random(42).shuffle(train_rows)
     train_rows, eval_rows = train_rows[:args.train_limit], eval_rows[:args.eval_limit]
-    train = [x for row in train_rows if (x := encode_conversation(row["messages"], tokenizer, args.max_length))]
-    evaluation = [x for row in eval_rows if (x := encode_conversation(row["messages"], tokenizer, args.max_length))]
+    try:
+        train, evaluation = encode_splits(
+            train_rows, eval_rows, tokenizer, args.max_length, require_complete=natural72,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if not train or not evaluation:
         parser.error("tokenization left no train or evaluation examples")
     if not all(any(token != -100 for token in item["labels"]) for item in train + evaluation):
@@ -419,6 +474,7 @@ def main(argv=None):
     model = Qwen3_5ForCausalLM.from_pretrained(
         MODEL, revision=REVISION, quantization_config=quant, torch_dtype=torch.bfloat16,
         device_map={"": "cuda:0"}, low_cpu_mem_usage=True, attn_implementation="sdpa",
+        local_files_only=natural72,
         use_kernels=False,  # Keep optional Hub kernels out of the offline baseline.
     )
     model.config.use_cache = False
@@ -517,6 +573,7 @@ def main(argv=None):
             "QLoRA on a pretrained base is an adapter experiment, not a from-scratch Umay model.",
             "The allocator cap is not a substitute for physical VRAM measurement.",
             "Same-source masked loss does not establish human-rated chat quality or generalization.",
+            "The private natural72 pilot is limited to its approved development scope." if natural72 else
             "The bilingual candidate remains quarantined pending human language review and rights/attribution review.",
         ],
     }
