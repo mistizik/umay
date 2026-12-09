@@ -4,8 +4,12 @@
 import argparse
 import hashlib
 import json
+import math
 import random
+import re
 import time
+import unicodedata
+from collections import Counter
 from pathlib import Path
 
 
@@ -14,6 +18,30 @@ REVISION = "1001bb4d826a52d1f399e183466143f4da7b741b"
 DATASET = "3nesdeniz/turkish-daily-dialogues-5k"
 # Add a digest only after documented human quality and rights review.
 APPROVED_MANIFEST_SHA256 = frozenset()
+
+WORKSHOP_SCHEMA = "mistizik/workshop-stock-candidate-v2"
+WORKSHOP_STATUS = "unreviewed_synthetic_candidate_not_approved_for_training"
+PRIVATE_REVIEW_SCHEMA = "mistizik/private-pilot-review-v1"
+PRIVATE_PILOT_SCOPE = "private_stock_card_sft_pilot_only"
+REVIEW_RECORD_NAME = "review_gate.json"
+# Add a (manifest SHA-256, separate review SHA-256) pair only after documented human review.
+APPROVED_PRIVATE_PILOT_PAIRS = frozenset({
+    ("fc05122470eb056bd94443743b19f4c60009c927e93397afeb52771b727e40b9",
+     "d54e859c917d08e4ce94117a7018c76bc15e9905de55b613064abcba204bed48"),
+})
+PRIVATE_REVIEW_LIMITS = {
+    "max_steps": 4, "max_length": 128, "train_limit": 32, "eval_limit": 32,
+    "eval_examples": 16, "loss_chunk_tokens": 16, "allocator_cap_mib": 6656,
+}
+WORKSHOP_FAMILIES = ("lookup", "remaining", "absent")
+WORKSHOP_COUNTS = {
+    split: {"rows": size, "language": {"tr": size * 2 // 3, "en": size // 3},
+            "family": dict.fromkeys(WORKSHOP_FAMILIES, size // 3)}
+    for split, size in (("train", 240), ("validation", 48))
+}
+TRAINING_NOT_APPROVED = (
+    "training requires reviewed, explicitly approved prepared data; use --synthetic-smoke to test hardware"
+)
 
 
 def sha256(path):
@@ -106,28 +134,202 @@ def select_synthetic_smoke():
     return train, evaluation, hashes, {"dataset": "builtin-synthetic-smoke-v1"}
 
 
-def reviewed_training_inputs(prepared):
-    prepared = prepared.resolve(strict=True)
+def digest_bytes(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def private_json(blob, label):
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    try:
+        return json.loads(blob.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        raise ValueError(f"invalid {label} JSON") from None
+
+
+def regular_file_bytes(path, max_bytes, label):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{label} must be a regular file, not a symlink")
+    with path.open("rb") as stream:
+        payload = stream.read(max_bytes + 1)
+    if not payload or len(payload) > max_bytes:
+        raise ValueError(f"{label} is empty or too large")
+    return payload
+
+
+def contains_quarantine(path):
+    return any("quarantine" in part.casefold() for part in path.parts)
+
+
+def validate_private_limits(limits, requested):
+    if not isinstance(limits, dict) or set(limits) != set(PRIVATE_REVIEW_LIMITS):
+        raise ValueError("invalid private pilot review limits")
+    for key, ceiling in PRIVATE_REVIEW_LIMITS.items():
+        if type(limits[key]) is not int or not 1 <= limits[key] <= ceiling:
+            raise ValueError("invalid private pilot review limits")
+    request_keys = (set(limits) - {"allocator_cap_mib"}) | {"allocator_cap_gib"}
+    if not isinstance(requested, dict) or set(requested) != request_keys:
+        raise ValueError("private pilot requires explicit training limits")
+    for key, allowed in limits.items():
+        if key == "allocator_cap_mib":
+            gib = requested["allocator_cap_gib"]
+            if type(gib) not in (float, int) or not 1 <= gib <= allowed / 1024:
+                raise ValueError("allocator cap exceeds reviewed private pilot limits")
+        elif type(requested[key]) is not int or not 1 <= requested[key] <= allowed:
+            raise ValueError("requested training exceeds reviewed private pilot limits")
+
+
+def checked_workshop_rows(files, reviewed_ids):
+    row_keys = {"id", "scenario_id", "template_id", "language", "family", "messages"}
+    rows_by_split, split_keys, indexed = {}, {}, {}
+    for split, expected in WORKSHOP_COUNTS.items():
+        rows = [private_json(line, f"workshop {split} row")
+                for line in files[f"{split}.jsonl"].splitlines()]
+        if len(rows) != expected["rows"]:
+            raise ValueError("invalid workshop split row count")
+        unique = {key: set() for key in ("id", "scenario_id", "template_id", "prompt")}
+        for row in rows:
+            if not isinstance(row, dict) or row.keys() != row_keys or any(
+                not isinstance(row[key], str) or not row[key].strip() for key in row_keys - {"messages"}
+            ):
+                raise ValueError("invalid workshop row")
+            messages = row["messages"]
+            if not isinstance(messages, list) or len(messages) != 2 or any(
+                not isinstance(turn, dict) or turn.keys() != {"role", "content"} or turn["role"] != role
+                or not isinstance(turn["content"], str) or not turn["content"].strip()
+                or any(marker in turn["content"] for marker in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"))
+                for turn, role in zip(messages, ("user", "assistant"))
+            ):
+                raise ValueError("invalid workshop conversation")
+            prompt = " ".join(unicodedata.normalize("NFKC", messages[0]["content"]).casefold().split())
+            if row["id"] in unique["id"] or prompt in unique["prompt"]:
+                raise ValueError("duplicate workshop row ID or prompt")
+            for key in ("id", "scenario_id", "template_id"):
+                unique[key].add(row[key])
+            unique["prompt"].add(prompt)
+            indexed[split, row["id"]] = row
+        for key in ("language", "family"):
+            if Counter(row[key] for row in rows) != expected[key]:
+                raise ValueError("invalid workshop split distribution")
+        rows_by_split[split], split_keys[split] = rows, unique
+    if any(split_keys["train"][key] & split_keys["validation"][key] for key in split_keys["train"]):
+        raise ValueError("workshop training and validation splits overlap")
+
+    queue = [private_json(line, "workshop review queue row")
+             for line in files["human_review.jsonl"].splitlines()]
+    strata, ids_in_queue = set(), []
+    for sample in queue:
+        if (not isinstance(sample, dict) or sample.keys() != row_keys | {"split", "decision"}
+                or sample["decision"] != "pending" or not isinstance(sample["split"], str)
+                or not isinstance(sample["id"], str)
+                or indexed.get((sample["split"], sample["id"])) != {key: sample[key] for key in row_keys}):
+            raise ValueError("workshop review queue does not match the candidate rows")
+        strata.add((sample["split"], sample["language"], sample["family"]))
+        ids_in_queue.append(sample["id"])
+    if (len(queue) != 12 or len(strata) != 12 or not isinstance(reviewed_ids, list)
+            or len(reviewed_ids) != 12 or not all(isinstance(key, str) for key in reviewed_ids)
+            or set(reviewed_ids) != set(ids_in_queue)):
+        raise ValueError("private pilot review must cover all 12 workshop review samples")
+    return rows_by_split["train"], rows_by_split["validation"]
+
+
+def reviewed_workshop_inputs(prepared, manifest_bytes, manifest_sha, review_record, limits):
+    if review_record is None:
+        raise ValueError(TRAINING_NOT_APPROVED)
+    record = Path(review_record)
+    resolved_record = record.resolve(strict=True)
+    if (record.name != REVIEW_RECORD_NAME or resolved_record.name != REVIEW_RECORD_NAME
+            or record.absolute() != resolved_record or resolved_record.is_relative_to(prepared)
+            or contains_quarantine(record) or contains_quarantine(resolved_record)):
+        raise ValueError("private pilot requires a separate, non-quarantined review_gate.json")
+    review_bytes = regular_file_bytes(resolved_record, 64 * 1024, "review record")
+    review_sha = digest_bytes(review_bytes)
+    if review_sha == manifest_sha or (manifest_sha, review_sha) not in APPROVED_PRIVATE_PILOT_PAIRS:
+        raise ValueError(TRAINING_NOT_APPROVED)
+
+    manifest = private_json(manifest_bytes, "workshop manifest")
+    review = private_json(review_bytes, "review record")
+    filenames = ("train.jsonl", "validation.jsonl", "human_review.jsonl")
+    if (not isinstance(manifest, dict) or manifest.get("schema") != WORKSHOP_SCHEMA
+            or manifest.get("status") != WORKSHOP_STATUS or manifest.get("external_sources") != []
+            or manifest.get("privileged_or_private_inputs") is not False
+            or manifest.get("human_quality_review") != "pending"
+            or not re.fullmatch("[0-9a-f]{64}", str(manifest.get("generator_sha256")))
+            or manifest.get("counts") != WORKSHOP_COUNTS
+            or not isinstance(manifest.get("review_queue"), dict)
+            or manifest["review_queue"].get("rows") != 12
+            or not isinstance(manifest.get("outputs"), dict)
+            or set(manifest["outputs"]) != set(filenames)):
+        raise ValueError("invalid first-party workshop candidate manifest")
+    queue_metadata = manifest["outputs"]["human_review.jsonl"]
+    if (not isinstance(queue_metadata, dict) or not isinstance(review, dict)
+            or review.get("schema") != PRIVATE_REVIEW_SCHEMA
+            or review.get("scope") != PRIVATE_PILOT_SCOPE or review.get("manifest_sha256") != manifest_sha
+            or review.get("generator_sha256") != manifest["generator_sha256"]
+            or review.get("review_queue_sha256") != queue_metadata.get("sha256")
+            or review.get("human_quality_review") != "passed"
+            or review.get("rights_review") != "passed_for_private_pilot"
+            or type(review.get("unresolved_issues")) is not int or review["unresolved_issues"] != 0):
+        raise ValueError("private pilot review does not approve this exact workshop candidate")
+    validate_private_limits(review.get("limits"), limits)
+
+    files = {}
+    for name in filenames:
+        path = prepared / name
+        payload = regular_file_bytes(path, 2 * 1024 * 1024, "workshop " + name)
+        metadata = manifest["outputs"][name]
+        if (not isinstance(metadata, dict) or metadata.keys() != {"bytes", "sha256"}
+                or type(metadata["bytes"]) is not int or len(payload) != metadata["bytes"]
+                or digest_bytes(payload) != metadata["sha256"]):
+            raise ValueError(f"workshop {name} does not match its manifest")
+        files[name] = payload
+    rows = checked_workshop_rows(files, review.get("reviewed_sample_ids"))
+    paths = {"train": "train.jsonl", "eval": "validation.jsonl"}
+    hashes = {split: manifest["outputs"][name]["sha256"] for split, name in paths.items()}
+    identity = {"dataset": WORKSHOP_SCHEMA, "scope": PRIVATE_PILOT_SCOPE,
+                "manifest_sha256": manifest_sha, "review_sha256": review_sha}
+    return (prepared, paths, hashes, identity), rows
+
+
+def reviewed_training_inputs_with_rows(prepared, review_record=None, limits=None):
+    supplied = Path(prepared)
+    prepared = supplied.resolve(strict=True)
+    if contains_quarantine(supplied) or contains_quarantine(prepared):
+        raise ValueError("quarantined data cannot be used for training")
 
     def checked(path):
         path = path.resolve(strict=True)
-        if not path.is_relative_to(prepared) or any("quarantine" in x.casefold() for x in path.parts):
+        if not path.is_relative_to(prepared) or contains_quarantine(path):
             raise ValueError("quarantined or out-of-directory data cannot be used for training")
         return path
 
-    checked(prepared)
-    manifest_bytes = checked(prepared / "manifest.json").read_bytes()
-    if hashlib.sha256(manifest_bytes).hexdigest() not in APPROVED_MANIFEST_SHA256:
-        raise ValueError("training requires reviewed, explicitly approved prepared data; use --synthetic-smoke to test hardware")
-    manifest = json.loads(manifest_bytes)
+    manifest_file = prepared / "manifest.json"
+    manifest_bytes = regular_file_bytes(checked(manifest_file), 1024 * 1024, "prepared data manifest")
+    manifest_sha = digest_bytes(manifest_bytes)
+    if any(manifest_sha == candidate_sha for candidate_sha, _ in APPROVED_PRIVATE_PILOT_PAIRS):
+        if supplied.absolute() != prepared or manifest_file.is_symlink():
+            raise ValueError("workshop paths must not use symlinks or indirect paths")
+        return reviewed_workshop_inputs(prepared, manifest_bytes, manifest_sha, review_record, limits)
+    if review_record is not None or manifest_sha not in APPROVED_MANIFEST_SHA256:
+        raise ValueError(TRAINING_NOT_APPROVED)
+    manifest = private_json(manifest_bytes, "prepared data manifest")
     if (not isinstance(manifest, dict) or manifest.get("status") != "approved_daily_dialogues_sft"
             or manifest.get("dataset") != DATASET
             or manifest.get("revision") != "ed5f958a1e0d115c74f74e5cdde692ec80e594c0"):
-        raise ValueError("training requires reviewed, explicitly approved prepared data; use --synthetic-smoke to test hardware")
+        raise ValueError(TRAINING_NOT_APPROVED)
     for name in ("train.jsonl", "eval.jsonl"):
         checked(prepared / name)
     paths, hashes, identity = prepared_splits(prepared, manifest)
-    return prepared, paths, hashes, identity
+    return (prepared, paths, hashes, {**identity, "manifest_sha256": manifest_sha}), None
+
+
+def reviewed_training_inputs(prepared, review_record=None, limits=None):
+    metadata, _ = reviewed_training_inputs_with_rows(prepared, review_record, limits)
+    return metadata
 
 
 def main(argv=None):
@@ -136,6 +338,7 @@ def main(argv=None):
     source.add_argument("--prepared-dir", type=Path)
     source.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--review-record", type=Path, help="private review_gate.json outside the workshop data directory")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--allocator-cap-gib", type=float, default=7.75)
     parser.add_argument("--max-length", type=int, default=2048)
@@ -145,18 +348,28 @@ def main(argv=None):
     parser.add_argument("--eval-examples", type=int, default=16)
     parser.add_argument("--loss-chunk-tokens", type=int, default=16)
     args = parser.parse_args(argv)
-    if min(args.allocator_cap_gib, args.max_length, args.train_limit, args.eval_limit,
+    if not math.isfinite(args.allocator_cap_gib) or min(
+           args.allocator_cap_gib, args.max_length, args.train_limit, args.eval_limit,
            args.max_steps, args.eval_examples, args.loss_chunk_tokens) < 1:
-        parser.error("all limits must be positive")
+        parser.error("all limits must be finite and positive")
 
     if not args.preflight and args.output_dir is None:
         parser.error("--output-dir is required unless --preflight is set")
     try:
         if args.synthetic_smoke:
+            if args.review_record is not None:
+                parser.error("--review-record is only supported with --prepared-dir")
             train_rows, eval_rows, hashes, identity = select_synthetic_smoke()
         else:
-            prepared, paths, hashes, identity = reviewed_training_inputs(args.prepared_dir)
-            if not args.preflight:
+            limits = {key: getattr(args, key) for key in
+                      ("max_steps", "max_length", "train_limit", "eval_limit",
+                       "eval_examples", "loss_chunk_tokens", "allocator_cap_gib")}
+            (prepared, paths, hashes, identity), workshop_rows = reviewed_training_inputs_with_rows(
+                args.prepared_dir, args.review_record, limits
+            )
+            if workshop_rows is not None:
+                train_rows, eval_rows = workshop_rows
+            elif not args.preflight:
                 train_rows = read_rows(prepared / paths["train"])
                 eval_rows = read_rows(prepared / paths["eval"])
     except (OSError, KeyError, ValueError) as exc:

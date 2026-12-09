@@ -49,6 +49,53 @@ class TrainStageTests(unittest.TestCase):
             with patch.object(stage.tempfile, "gettempdir", side_effect=FileNotFoundError):
                 self.assertEqual(stage.build_plan(args)["status"], "planned")
 
+    def test_reviewed_plan_uses_trainer_gate_and_forwards_verified_sidecar_and_limits(self):
+        with test_directory() as directory:
+            root = Path(directory)
+            prepared = root / "data"
+            prepared.mkdir()
+            manifest = prepared / "manifest.json"
+            manifest.write_bytes(b"fake manifest, approvals remain empty")
+            review = root / "review_gate.json"
+            review.write_bytes(b"fake review used only with a mocked gate")
+            _, args = stage.cli_args(["--prepared-dir", str(prepared), "--review-record", str(review),
+                                      "--output-dir", str(root / "new"), "--eval-limit", "32"])
+            identity = {"dataset": "test-only", "manifest_sha256": stage.trainer.sha256(manifest),
+                        "review_sha256": stage.trainer.sha256(review)}
+            limits = {"max_steps": 4, "max_length": 128, "train_limit": 32, "eval_limit": 32,
+                      "eval_examples": 16, "loss_chunk_tokens": 16, "allocator_cap_gib": 6.50}
+            metadata = prepared, {}, {"train": "train-sha", "eval": "eval-sha"}, identity
+            with patch.object(stage.trainer, "reviewed_training_inputs", return_value=metadata) as gate:
+                plan = stage.build_plan(args)
+                gate.assert_called_once_with(prepared, review_record=review, limits=limits)
+                self.assertEqual(plan["manifest_sha256"], identity["manifest_sha256"])
+                self.assertEqual(plan["review_sha256"], identity["review_sha256"])
+                self.assertEqual(plan["limits"], limits)
+                self.assertEqual(plan["command"][plan["command"].index("--review-record") + 1], str(review))
+                self.assertEqual(plan["command"][plan["command"].index("--eval-examples") + 1], "16")
+                review.write_bytes(b"changed after the mocked gate preflight")
+                with self.assertRaisesRegex(ValueError, "review record changed"):
+                    stage.build_plan(args)
+            self.assertFalse(args.output_dir.exists())
+
+    def test_reviewed_checkpoint_requires_the_same_report_digests(self):
+        with test_directory() as directory:
+            output = Path(directory)
+            (output / "adapter").mkdir()
+            (output / "adapter" / "adapter_model.safetensors").write_bytes(b"mock data")
+            report_path = output / "pilot-report.json"
+            plan = {"mode": "reviewed_corpus", "model": "test", "model_revision": "pinned",
+                    "max_steps": 1, "split_sha256": {"train": "a", "eval": "b"},
+                    "manifest_sha256": "manifest-digest", "review_sha256": "review-digest"}
+            report = {"status": "bounded_sft_pilot_completed", "model": "test", "model_revision": "pinned",
+                      "training_data_sha256": "a", "evaluation_data_sha256": "b", "optimizer_steps": 1,
+                      "manifest_sha256": "manifest-digest", "review_sha256": "wrong-digest"}
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                stage.verify_run(output, plan)
+            report_path.write_text(json.dumps({**report, "review_sha256": "review-digest"}), encoding="utf-8")
+            self.assertEqual(stage.verify_run(output, plan)["optimizer_steps"], 1)
+
     def test_plan_refuses_an_existing_run_even_if_not_complete(self):
         with test_directory() as directory:
             _, args = stage.cli_args(["--synthetic-smoke", "--output-dir", directory])

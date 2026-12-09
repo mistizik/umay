@@ -23,6 +23,8 @@ import train_umay_4b_sft_qlora as trainer
 TRAINER = Path(trainer.__file__).resolve()
 D_DRIVE = Path("/mnt/d")
 GIB = 2**30
+LIMIT_KEYS = ("max_steps", "max_length", "train_limit", "eval_limit",
+              "eval_examples", "loss_chunk_tokens", "allocator_cap_gib")
 
 
 class StageError(ValueError):
@@ -34,6 +36,7 @@ def cli_args(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic-smoke", action="store_true", help="exactly one synthetic optimizer step")
     source.add_argument("--prepared-dir", type=Path, help="trainer-approved corpus; never auto-approved")
+    parser.add_argument("--review-record", type=Path, help="separate private review_gate.json for a reviewed pilot")
     parser.add_argument("--output-dir", type=Path, required=True, help="new, private directory outside Git")
     parser.add_argument("--hf-cache", type=Path, help="D:-backed Hugging Face hub cache; required to execute")
     parser.add_argument("--allocator-cap-gib", type=float, default=6.50)
@@ -41,16 +44,25 @@ def cli_args(argv=None):
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--train-limit", type=int)
     parser.add_argument("--eval-limit", type=int)
+    parser.add_argument("--eval-examples", type=int, help="examples used for evaluation, at most --eval-limit")
+    parser.add_argument("--loss-chunk-tokens", type=int, default=16)
     parser.add_argument("--execute", action="store_true", help="explicitly launch; default is read-only planning")
     args = parser.parse_args(argv)
     defaults = (1, 1, 1) if args.synthetic_smoke else (4, 32, 16)
     for name, fallback in zip(("max_steps", "train_limit", "eval_limit"), defaults):
         value = getattr(args, name)
         setattr(args, name, fallback if value is None else value)
+    if args.eval_examples is None:
+        args.eval_examples = min(args.eval_limit, 16)
+    if args.synthetic_smoke and args.review_record is not None:
+        parser.error("--review-record is only supported with --prepared-dir")
     if not math.isfinite(args.allocator_cap_gib) or not 1 <= args.allocator_cap_gib <= 7.75:
         parser.error("allocator cap must be finite and between 1 and 7.75 GiB")
-    if min(args.max_steps, args.train_limit, args.eval_limit, args.max_length) < 1:
-        parser.error("steps, example counts and context limit must be positive")
+    if min(args.max_steps, args.train_limit, args.eval_limit, args.max_length,
+           args.eval_examples, args.loss_chunk_tokens) < 1:
+        parser.error("steps, example counts and token limits must be positive")
+    if args.eval_examples > args.eval_limit:
+        parser.error("--eval-examples cannot exceed --eval-limit")
     if args.synthetic_smoke and (args.max_steps, args.train_limit, args.eval_limit) != (1, 1, 1):
         parser.error("synthetic smoke requires one step, one training row and one evaluation row")
     if args.execute and args.hf_cache is None:
@@ -68,27 +80,40 @@ def build_plan(args):
         raise StageError("output already exists; never reuse a prior run directory")
     if inside_git(output):
         raise StageError("keep model outputs outside Git checkouts")
+    manifest_sha = review_sha = None
+    limits = {key: getattr(args, key) for key in LIMIT_KEYS}
     if args.synthetic_smoke:
         _, _, hashes, identity = trainer.select_synthetic_smoke()
-        source, manifest_sha = ["--synthetic-smoke"], None
+        source = ["--synthetic-smoke"]
     else:
-        prepared, _, hashes, identity = trainer.reviewed_training_inputs(args.prepared_dir)
-        manifest_sha = trainer.sha256(prepared / "manifest.json")
-        if manifest_sha not in trainer.APPROVED_MANIFEST_SHA256:
+        # Pass the original paths so the trainer can reject v2 symlinks and aliases.
+        prepared, _, hashes, identity = trainer.reviewed_training_inputs(
+            args.prepared_dir, review_record=args.review_record, limits=limits,
+        )
+        manifest_sha = identity["manifest_sha256"]
+        if trainer.sha256(prepared / "manifest.json") != manifest_sha:
             raise StageError("manifest changed since data preflight")
         source = ["--prepared-dir", str(prepared)]
+        if args.review_record is not None:
+            review = args.review_record.resolve(strict=True)
+            review_sha = identity["review_sha256"]
+            if review != args.review_record.absolute() or trainer.sha256(review) != review_sha:
+                raise StageError("review record changed since data preflight")
+            source.extend(("--review-record", str(review)))
     command = [
         sys.executable, str(TRAINER), *source, "--output-dir", str(output),
         "--allocator-cap-gib", str(args.allocator_cap_gib), "--max-length", str(args.max_length),
         "--max-steps", str(args.max_steps), "--train-limit", str(args.train_limit),
-        "--eval-limit", str(args.eval_limit), "--eval-examples", str(args.eval_limit),
+        "--eval-limit", str(args.eval_limit), "--eval-examples", str(args.eval_examples),
+        "--loss-chunk-tokens", str(args.loss_chunk_tokens),
     ]
     return {
         "schema": "umay-train-stage-v1", "status": "planned",
         "mode": "synthetic_smoke" if args.synthetic_smoke else "reviewed_corpus",
         "model": trainer.MODEL, "model_revision": trainer.REVISION,
         "trainer_sha256": trainer.sha256(TRAINER),
-        "input": identity, "manifest_sha256": manifest_sha, "split_sha256": hashes,
+        "input": identity, "manifest_sha256": manifest_sha, "review_sha256": review_sha,
+        "split_sha256": hashes, "limits": limits,
         "target": "MOTHERPC / WSL / RTX 4060", "offline": True, "auto_resume": False,
         "output_dir": str(output), "hf_cache": str(args.hf_cache.resolve()) if args.hf_cache else None,
         "allocator_cap_gib": args.allocator_cap_gib, "sequence_length_limit": args.max_length,
@@ -198,6 +223,8 @@ def verify_run(output, plan):
         or report.get("model_revision") != plan["model_revision"]
         or report.get("training_data_sha256") != plan["split_sha256"]["train"]
         or report.get("evaluation_data_sha256") != plan["split_sha256"]["eval"]
+        or any(plan.get(key) is not None and report.get(key) != plan[key]
+               for key in ("manifest_sha256", "review_sha256"))
         or type(steps) is not int or not 1 <= steps <= plan["max_steps"]
         or not adapter.is_file() or not adapter.stat().st_size
     ):
@@ -216,6 +243,8 @@ def execute(plan):
     check_motherpc()
     check_cached_model(cache)
     with exclusive_gpu():
+        if trainer.sha256(TRAINER) != plan["trainer_sha256"]:
+            raise StageError("trainer changed since planning")
         gpu = check_device(plan["allocator_cap_gib"])
         output.mkdir(mode=0o700)
         state = {**plan, "gpu": gpu, "status": "running", "started_at": utc_now()}
