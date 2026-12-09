@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -185,6 +186,93 @@ class TrainStageTests(unittest.TestCase):
             with self.assertRaisesRegex(stage.StageError, "never reuse"):
                 stage.build_plan(args)
 
+class CacheLayoutTests(unittest.TestCase):
+    shard_names = (
+        "model.safetensors-00001-of-00002.safetensors",
+        "model.safetensors-00002-of-00002.safetensors",
+    )
+
+    def fake_cache(self, directory, *, dedup):
+        cache = Path(directory) / "hf-cache"
+        model = cache / ("models--" + stage.trainer.MODEL.replace("/", "--"))
+        snapshot = model / "snapshots" / stage.trainer.REVISION
+        snapshot.mkdir(parents=True)
+        (model / "blobs").mkdir()
+        index = {"weight_map": {str(i): name for i, name in enumerate(self.shard_names)}}
+        (snapshot / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+        for name in ("config.json", "tokenizer_config.json"):
+            (snapshot / name).write_text("{}", encoding="utf-8")
+        layout = {}
+        for i, name in enumerate((*self.shard_names, "tokenizer.json")):
+            payload = f"artifact {i}".encode("ascii")
+            digest = hashlib.sha256(payload).hexdigest()
+            suffix = f"blobs/{i:02x}/{digest}"
+            alias = model / "blobs" / digest
+            if dedup:
+                final = cache / suffix
+                final.parent.mkdir(parents=True)
+                final.write_bytes(payload)
+                alias.symlink_to("../../" + suffix)
+            else:
+                alias.write_bytes(payload)
+            (snapshot / name).symlink_to("../../blobs/" + digest)
+            layout[name] = digest, suffix, len(payload)
+        return cache, model, snapshot, layout
+
+    def verifier(self, layout):
+        return patch.object(stage, "PINNED_HF_SHARED_BLOBS",
+                            {(stage.trainer.MODEL, stage.trainer.REVISION): layout})
+
+    def test_ordinary_model_blobs_and_exact_same_cache_aliases_work(self):
+        for dedup in (False, True):
+            with self.subTest(dedup=dedup), test_directory() as directory:
+                cache, _, _, layout = self.fake_cache(directory, dedup=dedup)
+                with self.verifier(layout):
+                    stage.check_cached_model(cache)
+
+    def test_rejects_shared_same_length_corruption(self):
+        with test_directory() as directory:
+            cache, _, _, layout = self.fake_cache(directory, dedup=True)
+            _, suffix, size = layout[self.shard_names[0]]
+            (cache / suffix).write_bytes(b"x" * size)
+            with self.verifier(layout), self.assertRaisesRegex(stage.StageError, "checksum mismatch"):
+                stage.check_cached_model(cache)
+
+    def test_rejects_direct_link_that_bypasses_the_model_alias(self):
+        with test_directory() as directory:
+            cache, _, snapshot, layout = self.fake_cache(directory, dedup=True)
+            name = self.shard_names[0]
+            _, suffix, _ = layout[name]
+            original = snapshot / name
+            original.unlink()
+            original.symlink_to(cache / suffix)
+            with self.verifier(layout), self.assertRaisesRegex(stage.StageError, "outside its cache"):
+                stage.check_cached_model(cache)
+
+    def test_rejects_inner_bucket_relinks_and_cross_cache_aliases(self):
+        for relink in ("bucket", "cross-cache", "model-local"):
+            with self.subTest(relink=relink), test_directory() as directory:
+                cache, model, _, layout = self.fake_cache(directory, dedup=True)
+                digest, suffix, _ = layout[self.shard_names[0]]
+                target = cache / suffix
+                outside = Path(directory) / "separate-cache" / suffix
+                outside.parent.mkdir(parents=True)
+                outside.write_bytes(target.read_bytes())
+                alias = model / "blobs" / digest
+                if relink == "bucket":
+                    target.unlink()
+                    target.parent.rmdir()
+                    target.parent.symlink_to(outside.parent, target_is_directory=True)
+                elif relink == "cross-cache":
+                    alias.unlink()
+                    alias.symlink_to(outside)
+                else:
+                    ordinary = model / "brute-local-file"
+                    ordinary.write_bytes(target.read_bytes())
+                    alias.unlink()
+                    alias.symlink_to(ordinary)
+                with self.verifier(layout), self.assertRaisesRegex(stage.StageError, "outside its cache"):
+                    stage.check_cached_model(cache)
 
 if __name__ == "__main__":
     unittest.main()

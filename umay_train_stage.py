@@ -26,6 +26,28 @@ GIB = 2**30
 LIMIT_KEYS = ("max_steps", "max_length", "train_limit", "eval_limit",
               "eval_examples", "loss_chunk_tokens", "allocator_cap_gib")
 
+# Official content SHA-256, same-cache shared object path, and bytes for one
+# observed Hub dedup layout. New revisions/layouts must be reviewed separately.
+PINNED_HF_SHARED_BLOBS = {
+    ("Qwen/Qwen3.5-4B-Base", "1001bb4d826a52d1f399e183466143f4da7b741b"): {
+        "model.safetensors-00001-of-00002.safetensors": (
+            "df547074dce70532a0493e5433152bd17a65efb89088cfabc2e7e2371a93d712",
+            "blobs/71/712a985dcc18e3ba16651d5bfb56e9fc2a16a489e1fb66341edb030888c6550d",
+            5329398712,
+        ),
+        "model.safetensors-00002-of-00002.safetensors": (
+            "590fbaac095dd31db886c322d9d2f7df47777966391acf306ddddc3e4e3a15ef",
+            "blobs/19/196f268c895c6432ec612e56eaf9f50572751940eceb6c06f4fff4922037653f",
+            3990429344,
+        ),
+        "tokenizer.json": (
+            "fe000e3ed39ed12b8d2481d527d44f93c65d37e87645d2dcc80d1bf9d50d2927",
+            "blobs/59/59036b7ec9c1c130de9dd3716f37308a51038389ae6fb9ba62e87c246696707a",
+            12807196,
+        ),
+    }
+}
+
 
 class StageError(ValueError):
     """The run did not satisfy a preparation or execution condition."""
@@ -138,24 +160,53 @@ def check_motherpc():
 def check_cached_model(cache):
     model_root = cache / ("models--" + trainer.MODEL.replace("/", "--"))
     snapshot = model_root / "snapshots" / trainer.REVISION
+    shared = PINNED_HF_SHARED_BLOBS.get((trainer.MODEL, trainer.REVISION), {})
+    outside = "pinned offline snapshot incomplete or outside its cache"
 
     def present(name):
+        if not isinstance(name, str) or not name or name in {".", ".."} or Path(name).name != name:
+            raise StageError(outside)
         path = snapshot / name
-        if (
-            not isinstance(name, str) or not name or Path(name).name != name
-            or not path.resolve().is_relative_to(model_root)
-            or not path.is_file() or not path.stat().st_size
-        ):
-            raise StageError("pinned offline snapshot incomplete or outside its cache")
+        try:
+            resolved = path.resolve(strict=True)
+            if name in shared and path.is_symlink():
+                digest, shared_suffix, size = shared[name]
+                raw = os.readlink(path)
+                alias = model_root / "blobs" / digest
+                # A normal Hub blob is inside model_root and needs no shared
+                # exception. A symlink at the pinned alias must match both hops,
+                # even when a relink would redirect back into model_root.
+                if Path(os.path.abspath(path.parent / raw)) == alias and alias.is_symlink():
+                    target = cache / shared_suffix
+                    if (
+                        raw != "../../blobs/" + digest
+                        or os.readlink(alias) != "../../" + shared_suffix
+                        or path.parent.resolve(strict=True) != path.parent
+                        or alias.parent.resolve(strict=True) != alias.parent
+                        or target.resolve(strict=True) != target
+                        or resolved != target
+                        or not target.is_file()
+                        or target.stat().st_size != size
+                    ):
+                        raise StageError(outside)
+                    if trainer.sha256(target) != digest:
+                        raise StageError("pinned shared offline snapshot checksum mismatch")
+                    return path
+            if not resolved.is_relative_to(model_root) or not resolved.is_file() or not resolved.stat().st_size:
+                raise StageError(outside)
+        except (OSError, RuntimeError) as exc:
+            raise StageError(outside) from exc
         return path
 
     index = json.loads(present("model.safetensors.index.json").read_text(encoding="utf-8"))
     mapping = index.get("weight_map") if isinstance(index, dict) else None
     if not isinstance(mapping, dict) or not mapping or not all(isinstance(x, str) for x in mapping.values()):
         raise StageError("invalid pinned weight index")
-    for name in (*sorted(set(mapping.values())), "config.json", "tokenizer.json", "tokenizer_config.json"):
+    weights = set(mapping.values())
+    if shared and weights != {name for name in shared if name.endswith(".safetensors")}:
+        raise StageError("weight index does not match the pinned model shards")
+    for name in (*sorted(weights), "config.json", "tokenizer.json", "tokenizer_config.json"):
         present(name)
-
 
 def gpu_lock_path():
     return Path(tempfile.gettempdir()) / "umay-qwen-nf4-cuda0.lock"
