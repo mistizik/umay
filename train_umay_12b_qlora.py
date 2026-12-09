@@ -93,17 +93,24 @@ def encode_conversation(messages, tokenizer, max_length):
     return ids, labels
 
 
-def encode_rows(rows, tokenizer, max_length):
-    import torch
-
-    encoded = []
+def encode_rows(rows, tokenizer, max_length, split):
+    encoded, too_long, no_target, longest = [], 0, 0, 0
     for row in rows:
-        messages = row["messages"]
-        example = encode_conversation(messages, tokenizer, max_length)
-        if example is not None:
-            encoded.append(tuple(torch.tensor(part, dtype=torch.long) for part in example))
+        example = encode_conversation(row["messages"], tokenizer, None)
+        if example is None:
+            no_target += 1
+            continue
+        length = len(example[0])
+        longest = max(longest, length)
+        if length > max_length:
+            too_long += 1
+        else:
+            encoded.append(example)
+    if too_long or no_target:
+        raise ValueError(f"{split}: {too_long} conversations exceed {max_length} tokens (longest {longest}); "
+                         f"{no_target} have no assistant targets")
     if not encoded:
-        raise ValueError("no examples remain after tokenization/truncation")
+        raise ValueError(f"{split}: no conversations to encode")
     return encoded
 
 
@@ -147,6 +154,7 @@ def main(argv=None):
     parser.add_argument("--prepared-dir", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, help="new private output directory")
     parser.add_argument("--preflight", action="store_true", help="verify the candidate manifest and split hashes without CUDA")
+    parser.add_argument("--tokenizer-preflight", action="store_true", help="also check complete conversations with the pinned tokenizer without CUDA")
     parser.add_argument("--train-limit", type=int)
     parser.add_argument("--eval-limit", type=int)
     parser.add_argument("--eval-examples", type=int, default=64)
@@ -157,7 +165,7 @@ def main(argv=None):
         parser.error("max length must be at least 8 and max steps, when set, must be positive")
     if any(value is not None and value < 1 for value in (args.train_limit, args.eval_limit, args.eval_examples)):
         parser.error("train/eval limits must be positive")
-    if not args.preflight and (args.work_dir is None or args.max_steps is None):
+    if not (args.preflight or args.tokenizer_preflight) and (args.work_dir is None or args.max_steps is None):
         parser.error("training requires --work-dir and an explicit --max-steps budget")
     if args.work_dir and (args.work_dir.exists() or args.work_dir.is_symlink()):
         parser.error("work directory already exists; choose a new path")
@@ -197,27 +205,38 @@ def main(argv=None):
                   "candidate_manifest_sha256": sha256_file(manifest_path),
                   "dataset_train_sha256": selected["train_sha256"],
                   "dataset_eval_sha256": selected["eval_sha256"]}
-    if args.preflight:
+    if args.preflight and not args.tokenizer_preflight:
         print(json.dumps({"status": "candidate_input_hashes_verified", **provenance}))
+        return
+
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    try:
+        train = encode_rows(read_jsonl(train_path, train_limit), tokenizer, args.max_length, "train")
+        evaluation = encode_rows(read_jsonl(eval_path, eval_limit), tokenizer, args.max_length, "eval")
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.tokenizer_preflight:
+        print(json.dumps({"status": "complete_conversations_verified", **provenance,
+                          "train_rows": len(train), "eval_rows": len(evaluation),
+                          "train_max_tokens": max(len(ids) for ids, _ in train),
+                          "eval_max_tokens": max(len(ids) for ids, _ in evaluation)}))
         return
 
     import torch
     from torch.utils.data import DataLoader
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
-    # Reserve the output immediately before GPU work to prevent concurrent overwrites.
     args.work_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
-
     random.seed(42)
     torch.manual_seed(42)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    train = encode_rows(read_jsonl(train_path, train_limit), tokenizer, args.max_length)
-    evaluation = encode_rows(read_jsonl(eval_path, eval_limit), tokenizer, args.max_length)
+    train = [tuple(torch.tensor(part, dtype=torch.long) for part in example) for example in train]
+    evaluation = [tuple(torch.tensor(part, dtype=torch.long) for part in example) for example in evaluation]
 
     model = AutoModelForCausalLM.from_pretrained(
         MODEL,

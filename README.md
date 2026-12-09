@@ -18,6 +18,8 @@ python train_umay_12b_qlora.py --prepared-dir /path/to/prepared-candidate --pref
 
 A GPU run requires an explicit `--max-steps` and a new private `--work-dir`. The manifest check establishes file integrity. Review the chosen data before training. The 128k configuration and general bilingual chat remain unverified.
 
+Use `--tokenizer-preflight` with the intended `--max-length` to check all selected conversations without loading model weights. Training rejects conversations that exceed that length or contain no assistant targets.
+
 ## Experimental 9B loading
 
 Use a GPU with more VRAM to serialize the pinned Qwen3.5-9B-Base revision in NF4. Move the private checkpoint directory to the target machine and verify it before measuring the GPU load.

@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from train_umay_12b_qlora import attention_mask, encode_conversation, encode_pair, main
+from train_umay_12b_qlora import attention_mask, encode_conversation, encode_pair, encode_rows, main
 
 
 class FakeTokenizer:
@@ -22,6 +22,14 @@ class FakeTokenizer:
 
 
 class Umay12BQloraPreparationTests(unittest.TestCase):
+    def test_training_split_rejects_partial_assistant_turn_and_accepts_boundary(self):
+        row = {"messages": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "BC"}]}
+        with self.assertRaisesRegex(ValueError, "train: 1 conversations exceed 6 tokens"):
+            encode_rows([row], FakeTokenizer(), 6, "train")
+        ids, labels = encode_rows([row], FakeTokenizer(), 7, "train")[0]
+        self.assertEqual(len(ids), 7)
+        self.assertEqual(labels[-3:], [ord("B"), ord("C"), 2])
+
     def test_mistral_folds_system_into_last_user_without_supervising_it(self):
         class NemoTokenizer(FakeTokenizer):
             def apply_chat_template(self, messages, tokenize, add_generation_prompt):
